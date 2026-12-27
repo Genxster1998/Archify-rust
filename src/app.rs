@@ -985,49 +985,10 @@ impl ArchifyApp {
                 ui.label("(Filtering App Store apps only)");
             }
         });
-
-        ui.horizontal(|ui| {
-            ui.label("Sort:");
-            let prev_order = self.app_sort_order;
-            egui::ComboBox::from_id_salt("app_sort_order_combo")
-                .selected_text(self.app_sort_order.label())
-                .show_ui(ui, |ui| {
-                    ui.selectable_value(
-                        &mut self.app_sort_order,
-                        AppSortOrder::Size,
-                        AppSortOrder::Size.label(),
-                    );
-                    ui.selectable_value(
-                        &mut self.app_sort_order,
-                        AppSortOrder::Name,
-                        AppSortOrder::Name.label(),
-                    );
-                    ui.selectable_value(
-                        &mut self.app_sort_order,
-                        AppSortOrder::Location,
-                        AppSortOrder::Location.label(),
-                    );
-                });
-            if self.app_sort_order != prev_order {
-                self.app_sort_ascending = self.app_sort_order.default_ascending();
-                self.save_settings();
-            }
-
-            let dir_label = if self.app_sort_ascending { "↑ Asc" } else { "↓ Desc" };
-            let dir_tooltip = if self.app_sort_ascending {
-                "Sorted ascending (click to reverse)"
-            } else {
-                "Sorted descending (click to reverse)"
-            };
-            if ui.button(dir_label).on_hover_text(dir_tooltip).clicked() {
-                self.app_sort_ascending = !self.app_sort_ascending;
-                self.save_settings();
-            }
-        });
         
         ui.separator();
         
-        // Filter and sort applications by selected criteria
+        // Filter applications by selected criteria
         let mut filtered_indices: Vec<usize> = self
             .apps
             .iter()
@@ -1040,6 +1001,71 @@ impl ArchifyApp {
             .map(|(idx, _)| idx)
             .collect();
 
+        // Select All checkbox and Sort controls on the same row
+        ui.horizontal(|ui| {
+            if !filtered_indices.is_empty() {
+                let all_selected = filtered_indices
+                    .iter()
+                    .all(|&idx| self.selected_apps.contains(&self.apps[idx].path));
+                let mut select_all = all_selected;
+                
+                if ui.checkbox(&mut select_all, "Select All").clicked() {
+                    if select_all {
+                        // Select all filtered apps
+                        for &idx in &filtered_indices {
+                            let path = &self.apps[idx].path;
+                            if !self.selected_apps.contains(path) {
+                                self.selected_apps.push(path.clone());
+                            }
+                        }
+                    } else {
+                        // Deselect all filtered apps
+                        self.selected_apps.retain(|p| {
+                            !filtered_indices.iter().any(|&idx| &self.apps[idx].path == p)
+                        });
+                    }
+                }
+            }
+
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if sort_direction_button(ui, self.app_sort_ascending).clicked() {
+                    self.app_sort_ascending = !self.app_sort_ascending;
+                    self.save_settings();
+                }
+
+                let prev_order = self.app_sort_order;
+                egui::ComboBox::from_id_salt("app_sort_order_combo")
+                    .width(105.0)
+                    .selected_text(self.app_sort_order.label())
+                    .show_ui(ui, |ui| {
+                        ui.with_layout(egui::Layout::top_down_justified(egui::Align::LEFT), |ui| {
+                            ui.selectable_value(
+                                &mut self.app_sort_order,
+                                AppSortOrder::Size,
+                                AppSortOrder::Size.label(),
+                            )
+                            .on_hover_text("Sort by estimated savable size");
+                            ui.selectable_value(
+                                &mut self.app_sort_order,
+                                AppSortOrder::Name,
+                                AppSortOrder::Name.label(),
+                            );
+                            ui.selectable_value(
+                                &mut self.app_sort_order,
+                                AppSortOrder::Location,
+                                AppSortOrder::Location.label(),
+                            );
+                        });
+                    });
+                if self.app_sort_order != prev_order {
+                    self.app_sort_ascending = self.app_sort_order.default_ascending();
+                    self.save_settings();
+                }
+
+                ui.label("Sort:");
+            });
+        });
+
         let sort_order = self.app_sort_order;
         let sort_ascending = self.app_sort_ascending;
         filtered_indices.sort_by(|&ia, &ib| {
@@ -1047,7 +1073,10 @@ impl ArchifyApp {
             let b = &self.apps[ib];
             match sort_order {
                 AppSortOrder::Size => {
-                    let cmp = a.total_size.cmp(&b.total_size);
+                    let cmp = a
+                        .savable_size
+                        .cmp(&b.savable_size)
+                        .then_with(|| a.total_size.cmp(&b.total_size));
                     let cmp = if sort_ascending { cmp } else { cmp.reverse() };
                     cmp.then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
                 }
@@ -1075,31 +1104,6 @@ impl ArchifyApp {
                 }
             }
         });
-
-        // Select All checkbox
-        if !filtered_indices.is_empty() {
-            let all_selected = filtered_indices
-                .iter()
-                .all(|&idx| self.selected_apps.contains(&self.apps[idx].path));
-            let mut select_all = all_selected;
-            
-            if ui.checkbox(&mut select_all, "Select All").clicked() {
-                if select_all {
-                    // Select all filtered apps
-                    for &idx in &filtered_indices {
-                        let path = &self.apps[idx].path;
-                        if !self.selected_apps.contains(path) {
-                            self.selected_apps.push(path.clone());
-                        }
-                    }
-                } else {
-                    // Deselect all filtered apps
-                    self.selected_apps.retain(|p| {
-                        !filtered_indices.iter().any(|&idx| &self.apps[idx].path == p)
-                    });
-                }
-            }
-        }
         
         // Show scanning progress if scanning
         if self.is_scanning {
@@ -1112,72 +1116,81 @@ impl ArchifyApp {
         
         // Applications list
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-            egui::Grid::new("apps_grid").num_columns(1).striped(true).spacing([0.0, 8.0]).show(ui, |ui| {
-                for &idx in &filtered_indices {
-                    let app_info = &self.apps[idx];
-                    ui.horizontal(|ui| {
-                        // Render App Icon
-                        let icon_cached = self.app_icons.get(&app_info.path);
-                        match icon_cached {
-                            Some(Some(texture)) => {
-                                ui.image((texture.id(), egui::Vec2::splat(64.0)));
-                            }
-                            Some(None) => {
-                                // Failed to load, show fallback
-                                ui.label(egui::RichText::new("📱").size(48.0));
-                            }
-                            None => {
-                                // Not in cache (never tried loading or currently loading)
-                                ui.label(egui::RichText::new("📱").size(48.0));
-                                if !self.loading_icons.contains(&app_info.path) {
-                                    self.loading_icons.insert(app_info.path.clone());
-                                    let path = app_info.path.clone();
-                                    let tx = self.icon_sender.clone();
-                                    let sem = self.icon_semaphore.clone();
-                                    let rt = RUNTIME.get().expect("Runtime not initialized").handle().clone();
-                                    rt.spawn(async move {
-                                        let _permit = sem.acquire().await;
-                                        let path_clone = path.clone();
-                                        let result = tokio::task::spawn_blocking(move || {
-                                            crate::icon_loader::get_app_icon_rgba(&path_clone, 128)
-                                        }).await;
-                                        if let Ok(Some((width, height, pixels))) = result {
-                                            let _ = tx.send((path, width, height, pixels)).await;
-                                        } else {
-                                            let _ = tx.send((path, 0, 0, Vec::new())).await;
-                                        }
-                                    });
+            ui.spacing_mut().item_spacing.y = 4.0;
+            for (row_idx, &idx) in filtered_indices.iter().enumerate() {
+                let app_info = &self.apps[idx];
+                let bg_fill = if row_idx % 2 == 1 {
+                    ui.visuals().faint_bg_color
+                } else {
+                    Color32::TRANSPARENT
+                };
+                egui::Frame::NONE
+                    .fill(bg_fill)
+                    .inner_margin(egui::Margin::symmetric(6, 6))
+                    .show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
+                        ui.horizontal_top(|ui| {
+                            // Render App Icon
+                            let icon_cached = self.app_icons.get(&app_info.path);
+                            match icon_cached {
+                                Some(Some(texture)) => {
+                                    ui.image((texture.id(), egui::Vec2::splat(64.0)));
+                                }
+                                Some(None) => {
+                                    // Failed to load, show fallback
+                                    ui.label(egui::RichText::new("📱").size(48.0));
+                                }
+                                None => {
+                                    // Not in cache (never tried loading or currently loading)
+                                    ui.label(egui::RichText::new("📱").size(48.0));
+                                    if !self.loading_icons.contains(&app_info.path) {
+                                        self.loading_icons.insert(app_info.path.clone());
+                                        let path = app_info.path.clone();
+                                        let tx = self.icon_sender.clone();
+                                        let sem = self.icon_semaphore.clone();
+                                        let rt = RUNTIME.get().expect("Runtime not initialized").handle().clone();
+                                        rt.spawn(async move {
+                                            let _permit = sem.acquire().await;
+                                            let path_clone = path.clone();
+                                            let result = tokio::task::spawn_blocking(move || {
+                                                crate::icon_loader::get_app_icon_rgba(&path_clone, 128)
+                                            }).await;
+                                            if let Ok(Some((width, height, pixels))) = result {
+                                                let _ = tx.send((path, width, height, pixels)).await;
+                                            } else {
+                                                let _ = tx.send((path, 0, 0, Vec::new())).await;
+                                            }
+                                        });
+                                    }
                                 }
                             }
-                        }
 
-                        ui.add_space(8.0);
+                            ui.add_space(8.0);
 
-                        // Render Checkbox and Details
-                        ui.vertical(|ui| {
-                            let mut selected = self.selected_apps.contains(&app_info.path);
-                            if ui.checkbox(&mut selected, &format!("{}", app_info.name)).clicked() {
-                                if selected {
-                                    self.selected_apps.push(app_info.path.clone());
-                                } else {
-                                    self.selected_apps.retain(|p| p != &app_info.path);
+                            // Render Checkbox and Details
+                            ui.vertical(|ui| {
+                                let mut selected = self.selected_apps.contains(&app_info.path);
+                                if ui.checkbox(&mut selected, &format!("{}", app_info.name)).clicked() {
+                                    if selected {
+                                        self.selected_apps.push(app_info.path.clone());
+                                    } else {
+                                        self.selected_apps.retain(|p| p != &app_info.path);
+                                    }
                                 }
-                            }
-                            ui.label(&format!("Type: {:?}", app_info.app_type));
-                            ui.label(&format!("Source: {}", app_info.app_source));
-                            ui.label(&format!("Location: {}", app_info.path.display()));
-                            ui.label(&format!("Size: {}", FileOperations::human_readable_size(app_info.total_size, 2)));
-                            ui.label(&format!("Estimated Savable: {}", FileOperations::human_readable_size(app_info.savable_size, 2)));
-                            // Show actual saved space if available (after processing)
-                            if let Some(saved) = crate::types::ProcessingState::default().saved_spaces.get(&app_info.name) {
-                                ui.label(&format!("Actual Saved: {}", FileOperations::human_readable_size(*saved, 2)));
-                            }
-                            ui.label(&format!("Architectures: {:?}", app_info.architectures));
+                                ui.label(&format!("Type: {:?}", app_info.app_type));
+                                ui.label(&format!("Source: {}", app_info.app_source));
+                                ui.label(&format!("Location: {}", app_info.path.display()));
+                                ui.label(&format!("Size: {}", FileOperations::human_readable_size(app_info.total_size, 2)));
+                                ui.label(&format!("Estimated Savable: {}", FileOperations::human_readable_size(app_info.savable_size, 2)));
+                                // Show actual saved space if available (after processing)
+                                if let Some(saved) = crate::types::ProcessingState::default().saved_spaces.get(&app_info.name) {
+                                    ui.label(&format!("Actual Saved: {}", FileOperations::human_readable_size(*saved, 2)));
+                                }
+                                ui.label(&format!("Architectures: {:?}", app_info.architectures));
+                            });
                         });
                     });
-                    ui.end_row();
-                }
-            });
+            }
         });
     }
     
@@ -1735,6 +1748,82 @@ impl Drop for ArchifyApp {
         self.scan_sender = None;
         self.scan_receiver = None;
     }
+}
+
+fn sort_direction_button(ui: &mut egui::Ui, ascending: bool) -> egui::Response {
+    let text = if ascending { "Asc" } else { "Desc" };
+    let tooltip = if ascending {
+        "Sorted ascending (click to reverse)"
+    } else {
+        "Sorted descending (click to reverse)"
+    };
+
+    let font_id = egui::TextStyle::Button.resolve(ui.style());
+    let galley = ui.painter().layout_no_wrap(
+        text.to_string(),
+        font_id,
+        ui.visuals().text_color(),
+    );
+    let icon_size = 10.0;
+    let icon_gap = 4.0;
+    let padding = ui.spacing().button_padding;
+    let desired_size = egui::vec2(
+        padding.x * 2.0 + icon_size + icon_gap + galley.size().x,
+        (galley.size().y + padding.y * 2.0).max(ui.spacing().interact_size.y),
+    );
+
+    let (rect, response) = ui.allocate_exact_size(desired_size, egui::Sense::click());
+    if ui.is_rect_visible(rect) {
+        let visuals = ui.style().interact(&response);
+        ui.painter().rect(
+            rect.expand(visuals.expansion),
+            visuals.corner_radius,
+            visuals.weak_bg_fill,
+            visuals.bg_stroke,
+            egui::StrokeKind::Inside,
+        );
+
+        let color = visuals.text_color();
+        let cx = rect.left() + padding.x + icon_size * 0.5;
+        let cy = rect.center().y;
+        let half_w = 3.5;
+        let half_h = 3.5;
+        let stroke = egui::Stroke::new(1.5, color);
+
+        // Vertical stem
+        ui.painter().line_segment(
+            [egui::pos2(cx, cy - half_h), egui::pos2(cx, cy + half_h)],
+            stroke,
+        );
+        // Arrowhead
+        if ascending {
+            ui.painter().line_segment(
+                [egui::pos2(cx - half_w, cy - 0.5), egui::pos2(cx, cy - half_h)],
+                stroke,
+            );
+            ui.painter().line_segment(
+                [egui::pos2(cx + half_w, cy - 0.5), egui::pos2(cx, cy - half_h)],
+                stroke,
+            );
+        } else {
+            ui.painter().line_segment(
+                [egui::pos2(cx - half_w, cy + 0.5), egui::pos2(cx, cy + half_h)],
+                stroke,
+            );
+            ui.painter().line_segment(
+                [egui::pos2(cx + half_w, cy + 0.5), egui::pos2(cx, cy + half_h)],
+                stroke,
+            );
+        }
+
+        let text_pos = egui::pos2(
+            rect.left() + padding.x + icon_size + icon_gap,
+            rect.center().y - galley.size().y * 0.5,
+        );
+        ui.painter().galley(text_pos, galley, color);
+    }
+
+    response.on_hover_text(tooltip)
 }
 
 fn requires_elevated_permissions(path: &std::path::Path) -> bool {
