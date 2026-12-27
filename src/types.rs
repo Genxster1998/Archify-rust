@@ -198,6 +198,37 @@ fn get_system_architecture() -> String {
     return "unknown".to_string();
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub enum AppSortOrder {
+    Size,
+    Name,
+    Location,
+}
+
+impl Default for AppSortOrder {
+    fn default() -> Self {
+        AppSortOrder::Name
+    }
+}
+
+impl AppSortOrder {
+    pub fn label(&self) -> &'static str {
+        match self {
+            AppSortOrder::Size => "By Size",
+            AppSortOrder::Name => "By Name",
+            AppSortOrder::Location => "By Location",
+        }
+    }
+
+    pub fn default_ascending(&self) -> bool {
+        match self {
+            AppSortOrder::Size => false,
+            AppSortOrder::Name => true,
+            AppSortOrder::Location => true,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UserSettings {
     pub processing_config: ProcessingConfig,
@@ -207,4 +238,8 @@ pub struct UserSettings {
     pub show_only_universal: bool,
     pub show_only_appstore: bool,
     pub dark_mode: Option<bool>,
-} 
+    #[serde(default)]
+    pub app_sort_order: AppSortOrder,
+    #[serde(default)]
+    pub app_sort_ascending: Option<bool>,
+}

@@ -32,16 +32,72 @@ impl BinaryProcessor {
         }
     }
 
+    /// Parse a comma-separated list of target architectures into a deduplicated list.
+    pub fn parse_target_architectures(target_arch: &str) -> Vec<String> {
+        let mut archs = Vec::new();
+        for part in target_arch.split(',') {
+            let trimmed = part.trim();
+            if !trimmed.is_empty() && !archs.iter().any(|a: &String| a == trimmed) {
+                archs.push(trimmed.to_string());
+            }
+        }
+        archs
+    }
+
+    /// Returns true if an architecture string represents an arm64e slice (including variants like arm64e.x1).
+    pub fn is_arm64e_arch(arch: &str) -> bool {
+        arch == "arm64e" || arch.starts_with("arm64e.")
+    }
+
+    /// Determine whether a binary slice architecture should be retained given desired target architectures.
+    /// Whenever `arm64` is selected, any `arm64e` slice (including `arm64e.*` variants) is automatically
+    /// retained so arm64e binaries are never trimmed down to arm64.
+    pub fn should_retain_arch(arch: &str, target_archs: &[String]) -> bool {
+        if target_archs.iter().any(|t| t == arch) {
+            return true;
+        }
+        if Self::is_arm64e_arch(arch)
+            && target_archs.iter().any(|t| t == "arm64" || Self::is_arm64e_arch(t))
+        {
+            return true;
+        }
+        false
+    }
+
+    /// Compute `(to_remove, to_keep)` for a binary's present architectures and desired target_arch CSV.
+    pub fn plan_architecture_removal(
+        present_archs: &[String],
+        target_arch: &str,
+    ) -> (Vec<String>, Vec<String>) {
+        let target_archs = Self::parse_target_architectures(target_arch);
+        let mut to_remove = Vec::new();
+        let mut to_keep = Vec::new();
+
+        for arch in present_archs {
+            if Self::should_retain_arch(arch, &target_archs) {
+                if !to_keep.iter().any(|k| k == arch) {
+                    to_keep.push(arch.clone());
+                }
+            } else if !to_remove.iter().any(|r| r == arch) {
+                to_remove.push(arch.clone());
+            }
+        }
+
+        (to_remove, to_keep)
+    }
+
     /// Helper to map cputype/cpusubtype to architecture string
     fn arch_name(cputype: u32, cpusubtype: u32) -> String {
-        // Mask off the high bit (capability bit) for cpusubtype
-        let masked_subtype = cpusubtype & 0x7FFFFFFF;
+        // Mask off the top 8 capability bits (CPU_SUBTYPE_MASK = 0xFF000000)
+        let masked_subtype = cpusubtype & 0x00FFFFFF;
         match (cputype, masked_subtype) {
+            (CPU_TYPE_X86_64, 8) => "x86_64h".to_string(), // CPU_SUBTYPE_X86_64_H = 8
             (CPU_TYPE_X86_64, _) => "x86_64".to_string(),
             (CPU_TYPE_X86, 3) => "i386".to_string(), // CPU_SUBTYPE_I386_ALL = 3
-            (CPU_TYPE_X86, 8) => "x86_64h".to_string(), // CPU_SUBTYPE_X86_64_H = 8
-            (CPU_TYPE_ARM64, 0) => "arm64".to_string(), // CPU_SUBTYPE_ARM64_ALL = 0
+            (CPU_TYPE_ARM64, 0) | (CPU_TYPE_ARM64, 1) => "arm64".to_string(), // CPU_SUBTYPE_ARM64_ALL / V8
             (CPU_TYPE_ARM64, CPU_SUBTYPE_ARM64E) => "arm64e".to_string(),
+            (CPU_TYPE_ARM64, 12) => "arm64e.x1".to_string(),
+            (CPU_TYPE_ARM64, _) if (cpusubtype & 0x80000000) != 0 => "arm64e".to_string(),
             (CPU_TYPE_ARM, 9) => "armv7".to_string(), // CPU_SUBTYPE_ARM_V7 = 9
             (CPU_TYPE_ARM, 11) => "armv7s".to_string(), // CPU_SUBTYPE_ARM_V7S = 11
             (CPU_TYPE_ARM, 12) => "armv7k".to_string(), // CPU_SUBTYPE_ARM_V7K = 12
@@ -52,6 +108,31 @@ impl BinaryProcessor {
             (16777234, _) => "ppc64".to_string(), // CPU_TYPE_POWERPC64 = 18 | 0x01000000 = 16777234
             _ => format!("{}:{}", cputype, cpusubtype),
         }
+    }
+
+    /// Get architectures using `lipo -archs` so slice names match what `lipo -remove` expects,
+    /// falling back to goblin parsing if `lipo -archs` fails.
+    async fn get_lipo_architectures(path: &Path) -> Result<Vec<String>> {
+        let output = TokioCommand::new("lipo")
+            .arg("-archs")
+            .arg(path)
+            .output()
+            .await;
+
+        if let Ok(output) = output {
+            if output.status.success() {
+                let arch_str = String::from_utf8_lossy(&output.stdout);
+                let archs: Vec<String> = arch_str
+                    .split_whitespace()
+                    .map(|s| s.to_string())
+                    .collect();
+                if !archs.is_empty() {
+                    return Ok(archs);
+                }
+            }
+        }
+
+        Self::get_architectures(path)
     }
 
     /// Get architectures present in a binary using goblin
@@ -109,40 +190,18 @@ impl BinaryProcessor {
             }
         }
 
-        // Check if the binary is universal
-        if !Self::is_universal(path)? {
+        // Check if the binary is universal and retrieve exact lipo architecture names
+        let archs = Self::get_lipo_architectures(path).await?;
+        if archs.len() <= 1 {
             debug!("Binary is not universal, skipping: {:?}", path);
             return Ok(logs);
         }
 
-        // Split target architectures (comma-separated list of archs to keep)
-        let target_archs: Vec<&str> = target_arch.split(',').collect();
-        let archs = Self::get_architectures(path)?;
+        // Compute which slices to remove and which to keep (with arm64e protection when arm64 is selected)
+        let (to_remove, to_keep) = Self::plan_architecture_removal(&archs, target_arch);
 
-        // Find which slices to remove (slices present in binary but not in target_archs)
-        let to_remove: Vec<String> = archs
-            .iter()
-            .cloned()
-            .filter(|arch| !target_archs.contains(&arch.as_str()))
-            .collect();
-
-        if to_remove.is_empty() {
-            let msg = format!(
-                "Binary {} already has only target architectures {:?}",
-                path.display(),
-                target_archs
-            );
-            info!("{}", msg);
-            logs.push(LogMessage {
-                timestamp: chrono::Utc::now(),
-                level: LogLevel::Info,
-                message: msg,
-            });
-            return Ok(logs);
-        }
-
-        // If we would remove all architectures, skip to avoid empty binary
-        if to_remove.len() == archs.len() {
+        // If we would remove all architectures, skip to avoid an empty binary
+        if to_keep.is_empty() {
             let msg = format!(
                 "Skipping binary {}: no matching target architectures found. Available: {:?}",
                 path.display(),
@@ -152,6 +211,21 @@ impl BinaryProcessor {
             logs.push(LogMessage {
                 timestamp: chrono::Utc::now(),
                 level: LogLevel::Warning,
+                message: msg,
+            });
+            return Ok(logs);
+        }
+
+        if to_remove.is_empty() {
+            let msg = format!(
+                "Binary {} already has only retained architectures {:?}",
+                path.display(),
+                to_keep
+            );
+            info!("{}", msg);
+            logs.push(LogMessage {
+                timestamp: chrono::Utc::now(),
+                level: LogLevel::Info,
                 message: msg,
             });
             return Ok(logs);
@@ -185,7 +259,7 @@ impl BinaryProcessor {
             "Successfully thinned binary {} (removed {:?}, kept {:?})",
             path.display(),
             to_remove,
-            target_archs
+            to_keep
         );
         info!("{}", msg);
         logs.push(LogMessage {

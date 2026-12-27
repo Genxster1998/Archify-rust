@@ -208,16 +208,21 @@ impl FileOperations {
             }
         }
 
-        // If target arch is not in binary, we can't thin it to that arch, so savable size is 0
-        if !architecture_sizes.contains_key(target_arch) {
+        let target_archs = BinaryProcessor::parse_target_architectures(target_arch);
+
+        // If none of the binary's architectures would be retained, we skip thinning it, so savable size is 0
+        let has_retained = architecture_sizes
+            .keys()
+            .any(|arch| BinaryProcessor::should_retain_arch(arch.as_str(), &target_archs));
+        if !has_retained {
             return Ok(0);
         }
 
-        // Calculate total size of unneeded architectures
+        // Calculate total size of unneeded architectures (excluding all retained slices, including protected arm64e)
         let unneeded_sizes: u64 = architecture_sizes
             .iter()
-            .filter(|(arch, _)| *arch != target_arch)
-            .map(|(_, size)| size)
+            .filter(|(arch, _)| !BinaryProcessor::should_retain_arch(arch.as_str(), &target_archs))
+            .map(|(_, size)| *size)
             .sum();
 
         Ok(unneeded_sizes)

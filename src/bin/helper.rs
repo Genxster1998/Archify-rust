@@ -77,6 +77,33 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
+fn parse_target_architectures(target_arch: &str) -> Vec<String> {
+    let mut archs = Vec::new();
+    for part in target_arch.split(',') {
+        let trimmed = part.trim();
+        if !trimmed.is_empty() && !archs.iter().any(|a: &String| a == trimmed) {
+            archs.push(trimmed.to_string());
+        }
+    }
+    archs
+}
+
+fn is_arm64e_arch(arch: &str) -> bool {
+    arch == "arm64e" || arch.starts_with("arm64e.")
+}
+
+fn should_retain_arch(arch: &str, target_archs: &[String]) -> bool {
+    if target_archs.iter().any(|t| t == arch) {
+        return true;
+    }
+    if is_arm64e_arch(arch)
+        && target_archs.iter().any(|t| t == "arm64" || is_arm64e_arch(t))
+    {
+        return true;
+    }
+    false
+}
+
 async fn thin_app(app_path: &str, target_arch: &str, no_sign: bool, use_codesign: bool, logger: &Logger) -> Result<()> {
     eprintln!("[HELPER] Starting thinning process for: {}", app_path);
     eprintln!("[HELPER] Target architecture: {}", target_arch);
@@ -87,8 +114,10 @@ async fn thin_app(app_path: &str, target_arch: &str, no_sign: bool, use_codesign
         return Err(anyhow::anyhow!("App path does not exist: {}", app_path));
     }
 
-    if !["x86_64", "arm64", "arm64e"].contains(&target_arch) {
-        return Err(anyhow::anyhow!("Invalid target architecture: {}", target_arch));
+    let target_archs = parse_target_architectures(target_arch);
+    let valid_archs = ["x86_64", "x86_64h", "arm64", "arm64e", "i386", "ppc", "ppc64"];
+    if target_archs.is_empty() || !target_archs.iter().all(|a| valid_archs.contains(&a.as_str())) {
+        return Err(anyhow::anyhow!("Invalid target architecture(s): {}", target_arch));
     }
 
     // Find all Mach-O binaries in the app
@@ -150,45 +179,52 @@ async fn thin_binary(binary_path: &str, target_arch: &str, no_sign: bool, use_co
         .output();
 
     let arch_output = match arch_output {
-        Ok(output) => output,
-        Err(_) => {
+        Ok(output) if output.status.success() => output,
+        _ => {
             eprintln!("[HELPER] Failed to get architectures for: {}", binary_path);
             return false;
         }
     };
 
     let arch_info = String::from_utf8_lossy(&arch_output.stdout);
-    let current_archs: Vec<&str> = arch_info
-        .split_whitespace()
-        .filter(|&arch| ["x86_64", "arm64", "arm64e", "i386", "ppc", "ppc64"].contains(&arch))
-        .collect();
+    let current_archs: Vec<&str> = arch_info.split_whitespace().collect();
 
     if current_archs.is_empty() {
         eprintln!("[HELPER] No valid architectures found in: {}", binary_path);
         return false;
     }
 
-    eprintln!("[HELPER] Current architectures: {:?}", current_archs);
-
-    // Split target architectures (comma-separated list of archs to keep)
-    let target_archs: Vec<&str> = target_arch.split(',').collect();
-
-    // Find which slices to remove (slices present in binary but not in target_archs)
-    let to_remove: Vec<&str> = current_archs
-        .iter()
-        .cloned()
-        .filter(|arch| !target_archs.contains(arch))
-        .collect();
-
-    if to_remove.is_empty() {
-        eprintln!("[HELPER] Binary already has only target architectures: {:?}", target_archs);
+    if current_archs.len() <= 1 {
+        eprintln!("[HELPER] Binary is not universal, skipping: {}", binary_path);
         return true;
     }
 
-    // Check if we are removing all slices (which is invalid)
-    if to_remove.len() == current_archs.len() {
+    eprintln!("[HELPER] Current architectures: {:?}", current_archs);
+
+    // Parse target architectures and apply arm64e protection when arm64 is selected
+    let target_archs = parse_target_architectures(target_arch);
+    let mut to_remove: Vec<&str> = Vec::new();
+    let mut to_keep: Vec<&str> = Vec::new();
+
+    for &arch in &current_archs {
+        if should_retain_arch(arch, &target_archs) {
+            if !to_keep.contains(&arch) {
+                to_keep.push(arch);
+            }
+        } else if !to_remove.contains(&arch) {
+            to_remove.push(arch);
+        }
+    }
+
+    // Check if we would remove all slices (no matching architectures to keep)
+    if to_keep.is_empty() {
         eprintln!("[HELPER] Skipping: no matching architectures to keep in: {}", binary_path);
         return true; // Skipping is considered success for the batch flow
+    }
+
+    if to_remove.is_empty() {
+        eprintln!("[HELPER] Binary already has only retained architectures: {:?}", to_keep);
+        return true;
     }
 
     // Use lipo -remove for in-place thinning
@@ -203,7 +239,7 @@ async fn thin_binary(binary_path: &str, target_arch: &str, no_sign: bool, use_co
 
     match status {
         Ok(status) if status.success() => {
-            eprintln!("[HELPER] Successfully thinned: {} (removed {:?})", binary_path, to_remove);
+            eprintln!("[HELPER] Successfully thinned: {} (removed {:?}, kept {:?})", binary_path, to_remove, to_keep);
             
             // Sign the binary if needed
             if !no_sign {

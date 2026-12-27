@@ -1,5 +1,6 @@
+use crate::binary_processor::BinaryProcessor;
 use crate::file_operations::FileOperations;
-use crate::types::{AppInfo, LogLevel, LogMessage, ProcessingConfig, BatchProcessingConfig, AppSource, UserSettings};
+use crate::types::{AppInfo, AppSortOrder, LogLevel, LogMessage, ProcessingConfig, BatchProcessingConfig, AppSource, UserSettings};
 use eframe::egui::{self, RichText};
 use std::path::PathBuf;
 use tokio::sync::mpsc;
@@ -70,6 +71,8 @@ pub struct ArchifyApp {
     pub icon_semaphore: std::sync::Arc<tokio::sync::Semaphore>,
     pub dark_mode: Option<bool>,
     pub theme_initialized: Option<bool>,
+    pub app_sort_order: AppSortOrder,
+    pub app_sort_ascending: bool,
 }
 
 impl ArchifyApp {
@@ -99,6 +102,8 @@ impl ArchifyApp {
                 show_only_universal: self.show_only_universal,
                 show_only_appstore: self.show_only_appstore,
                 dark_mode: self.dark_mode,
+                app_sort_order: self.app_sort_order,
+                app_sort_ascending: Some(self.app_sort_ascending),
             };
             if let Ok(json) = serde_json::to_string_pretty(&settings) {
                 let _ = std::fs::write(path, json);
@@ -117,27 +122,17 @@ impl ArchifyApp {
         let settings = Self::load_settings();
         let (icon_tx, icon_rx) = mpsc::channel(200);
         
+        let mut default_processing = ProcessingConfig::default();
+        default_processing.no_entitlements = false;
+        let default_sort_order = AppSortOrder::default();
+
         let mut app = Self {
             selected_tab: 0,
             apps: Vec::new(),
             selected_apps: Vec::new(),
-            processing_config: ProcessingConfig {
-                target_architecture: "x86_64".to_string(),
-                target_architectures: None,
-                no_sign: true,
-                no_entitlements: false,
-                use_codesign: false,
-                output_directory: None,
-            },
+            processing_config: default_processing.clone(),
             batch_config: BatchProcessingConfig {
-                processing_config: ProcessingConfig {
-                    target_architecture: "x86_64".to_string(),
-                    target_architectures: None,
-                    no_sign: true,
-                    no_entitlements: false,
-                    use_codesign: false,
-                    output_directory: None,
-                },
+                processing_config: default_processing,
                 save_logs_to_file: false,
                 parallel_processing: true,
                 max_parallel_jobs: 4,
@@ -183,19 +178,36 @@ impl ArchifyApp {
             icon_semaphore: std::sync::Arc::new(tokio::sync::Semaphore::new(3)),
             dark_mode: None,
             theme_initialized: None,
+            app_sort_order: default_sort_order,
+            app_sort_ascending: default_sort_order.default_ascending(),
         };
 
         if let Some(s) = settings {
             app.processing_config = s.processing_config;
-            if app.processing_config.target_architectures.is_none() {
-                app.processing_config.target_architectures = Some(vec![app.processing_config.target_architecture.clone()]);
-            }
+            let raw_archs: Vec<String> = match &app.processing_config.target_architectures {
+                Some(archs) if !archs.is_empty() => archs.clone(),
+                _ => vec![app.processing_config.target_architecture.clone()],
+            };
+            let normalized_archs = BinaryProcessor::parse_target_architectures(&raw_archs.join(","));
+            let final_archs = if normalized_archs.is_empty() {
+                ProcessingConfig::default()
+                    .target_architectures
+                    .unwrap_or_else(|| vec!["arm64".to_string()])
+            } else {
+                normalized_archs
+            };
+            app.processing_config.target_architecture = final_archs.join(",");
+            app.processing_config.target_architectures = Some(final_archs);
             app.batch_config = s.batch_config;
             app.custom_scan_dirs = s.custom_scan_dirs;
             app.scan_depth = s.scan_depth;
             app.show_only_universal = s.show_only_universal;
             app.show_only_appstore = s.show_only_appstore;
             app.dark_mode = s.dark_mode;
+            app.app_sort_order = s.app_sort_order;
+            app.app_sort_ascending = s
+                .app_sort_ascending
+                .unwrap_or_else(|| s.app_sort_order.default_ascending());
         }
 
         app
@@ -973,32 +985,117 @@ impl ArchifyApp {
                 ui.label("(Filtering App Store apps only)");
             }
         });
+
+        ui.horizontal(|ui| {
+            ui.label("Sort:");
+            let prev_order = self.app_sort_order;
+            egui::ComboBox::from_id_salt("app_sort_order_combo")
+                .selected_text(self.app_sort_order.label())
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(
+                        &mut self.app_sort_order,
+                        AppSortOrder::Size,
+                        AppSortOrder::Size.label(),
+                    );
+                    ui.selectable_value(
+                        &mut self.app_sort_order,
+                        AppSortOrder::Name,
+                        AppSortOrder::Name.label(),
+                    );
+                    ui.selectable_value(
+                        &mut self.app_sort_order,
+                        AppSortOrder::Location,
+                        AppSortOrder::Location.label(),
+                    );
+                });
+            if self.app_sort_order != prev_order {
+                self.app_sort_ascending = self.app_sort_order.default_ascending();
+                self.save_settings();
+            }
+
+            let dir_label = if self.app_sort_ascending { "↑ Asc" } else { "↓ Desc" };
+            let dir_tooltip = if self.app_sort_ascending {
+                "Sorted ascending (click to reverse)"
+            } else {
+                "Sorted descending (click to reverse)"
+            };
+            if ui.button(dir_label).on_hover_text(dir_tooltip).clicked() {
+                self.app_sort_ascending = !self.app_sort_ascending;
+                self.save_settings();
+            }
+        });
         
         ui.separator();
         
+        // Filter and sort applications by selected criteria
+        let mut filtered_indices: Vec<usize> = self
+            .apps
+            .iter()
+            .enumerate()
+            .filter(|(_, a)| {
+                let universal_filter = !self.show_only_universal || a.app_type == crate::types::AppType::Universal;
+                let appstore_filter = !self.show_only_appstore || a.app_source == AppSource::AppStore;
+                universal_filter && appstore_filter
+            })
+            .map(|(idx, _)| idx)
+            .collect();
+
+        let sort_order = self.app_sort_order;
+        let sort_ascending = self.app_sort_ascending;
+        filtered_indices.sort_by(|&ia, &ib| {
+            let a = &self.apps[ia];
+            let b = &self.apps[ib];
+            match sort_order {
+                AppSortOrder::Size => {
+                    let cmp = a.total_size.cmp(&b.total_size);
+                    let cmp = if sort_ascending { cmp } else { cmp.reverse() };
+                    cmp.then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+                }
+                AppSortOrder::Name => {
+                    let cmp = a.name.to_lowercase().cmp(&b.name.to_lowercase());
+                    let cmp = if sort_ascending { cmp } else { cmp.reverse() };
+                    cmp.then_with(|| a.path.cmp(&b.path))
+                }
+                AppSortOrder::Location => {
+                    let a_parent = a
+                        .path
+                        .parent()
+                        .map(|p| p.to_string_lossy().to_lowercase())
+                        .unwrap_or_default();
+                    let b_parent = b
+                        .path
+                        .parent()
+                        .map(|p| p.to_string_lossy().to_lowercase())
+                        .unwrap_or_default();
+                    let cmp = a_parent
+                        .cmp(&b_parent)
+                        .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+                        .then_with(|| a.path.cmp(&b.path));
+                    if sort_ascending { cmp } else { cmp.reverse() }
+                }
+            }
+        });
+
         // Select All checkbox
-        let filtered_apps: Vec<_> = self.apps.iter().filter(|a| {
-            let universal_filter = !self.show_only_universal || a.app_type == crate::types::AppType::Universal;
-            let appstore_filter = !self.show_only_appstore || a.app_source == AppSource::AppStore;
-            universal_filter && appstore_filter
-        }).collect();
-        
-        if !filtered_apps.is_empty() {
-            let all_selected = filtered_apps.iter().all(|a| self.selected_apps.contains(&a.path));
+        if !filtered_indices.is_empty() {
+            let all_selected = filtered_indices
+                .iter()
+                .all(|&idx| self.selected_apps.contains(&self.apps[idx].path));
             let mut select_all = all_selected;
             
             if ui.checkbox(&mut select_all, "Select All").clicked() {
                 if select_all {
                     // Select all filtered apps
-                    for app_info in filtered_apps {
-                        if !self.selected_apps.contains(&app_info.path) {
-                            self.selected_apps.push(app_info.path.clone());
+                    for &idx in &filtered_indices {
+                        let path = &self.apps[idx].path;
+                        if !self.selected_apps.contains(path) {
+                            self.selected_apps.push(path.clone());
                         }
                     }
                 } else {
                     // Deselect all filtered apps
                     self.selected_apps.retain(|p| {
-                        !filtered_apps.iter().any(|a| &a.path == p)
+                        !filtered_indices.iter().any(|&idx| &self.apps[idx].path == p)
                     });
                 }
             }
@@ -1016,11 +1113,8 @@ impl ArchifyApp {
         // Applications list
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
             egui::Grid::new("apps_grid").num_columns(1).striped(true).spacing([0.0, 8.0]).show(ui, |ui| {
-                for app_info in self.apps.iter().filter(|a| {
-                    let universal_filter = !self.show_only_universal || a.app_type == crate::types::AppType::Universal;
-                    let appstore_filter = !self.show_only_appstore || a.app_source == AppSource::AppStore;
-                    universal_filter && appstore_filter
-                }) {
+                for &idx in &filtered_indices {
+                    let app_info = &self.apps[idx];
                     ui.horizontal(|ui| {
                         // Render App Icon
                         let icon_cached = self.app_icons.get(&app_info.path);
@@ -1071,6 +1165,7 @@ impl ArchifyApp {
                             }
                             ui.label(&format!("Type: {:?}", app_info.app_type));
                             ui.label(&format!("Source: {}", app_info.app_source));
+                            ui.label(&format!("Location: {}", app_info.path.display()));
                             ui.label(&format!("Size: {}", FileOperations::human_readable_size(app_info.total_size, 2)));
                             ui.label(&format!("Estimated Savable: {}", FileOperations::human_readable_size(app_info.savable_size, 2)));
                             // Show actual saved space if available (after processing)
@@ -1092,7 +1187,12 @@ impl ArchifyApp {
         ui.label("Target Architectures to Keep:");
         ui.horizontal(|ui| {
             if self.processing_config.target_architectures.is_none() {
-                self.processing_config.target_architectures = Some(vec![self.processing_config.target_architecture.clone()]);
+                let parsed = BinaryProcessor::parse_target_architectures(&self.processing_config.target_architecture);
+                self.processing_config.target_architectures = Some(if parsed.is_empty() {
+                    vec!["arm64".to_string()]
+                } else {
+                    parsed
+                });
             }
             
             if let Some(ref mut archs) = self.processing_config.target_architectures {
@@ -1114,6 +1214,7 @@ impl ArchifyApp {
                 self.processing_config.target_architecture = archs.join(",");
             }
         });
+        ui.small("Note: arm64e slices are automatically preserved when arm64 is selected.");
         
         ui.checkbox(&mut self.processing_config.no_sign, "Don't sign binaries");
         ui.checkbox(&mut self.processing_config.no_entitlements, "Don't preserve entitlements");

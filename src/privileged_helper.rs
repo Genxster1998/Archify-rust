@@ -21,11 +21,12 @@ impl PrivilegedHelper {
         }
 
         let helper_str = helper_path.to_string_lossy().replace("'", "'\\''");
+        let target_arch_str = target_arch.replace("'", "'\\''");
         let mut commands = Vec::new();
 
         for app_path in app_paths {
             let app_str = app_path.to_string_lossy().replace("'", "'\\''");
-            let mut cmd = format!("'{}' thin '{}' {}", helper_str, app_str, target_arch);
+            let mut cmd = format!("'{}' thin '{}' '{}'", helper_str, app_str, target_arch_str);
             if no_sign {
                 cmd.push_str(" --no-sign");
             }

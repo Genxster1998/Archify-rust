@@ -9,9 +9,57 @@ pub mod icon_loader;
 
 #[cfg(test)]
 mod tests {
+    use crate::binary_processor::BinaryProcessor;
     use crate::file_operations::FileOperations;
     use crate::types::AppSource;
     use std::path::PathBuf;
+
+    #[test]
+    fn test_parse_target_architectures() {
+        assert_eq!(
+            BinaryProcessor::parse_target_architectures("arm64, arm64e, arm64, , x86_64"),
+            vec!["arm64", "arm64e", "x86_64"]
+        );
+        assert!(BinaryProcessor::parse_target_architectures(" , ").is_empty());
+    }
+
+    #[test]
+    fn test_multi_abi_retention_and_arm64e_protection() {
+        // Multi-ABI retention: keep both x86_64 and arm64, remove i386
+        let present = vec!["x86_64".into(), "arm64".into(), "i386".into()];
+        let (remove, keep) = BinaryProcessor::plan_architecture_removal(&present, "x86_64,arm64");
+        assert_eq!(remove, vec!["i386"]);
+        assert_eq!(keep, vec!["x86_64", "arm64"]);
+
+        // arm64e must NOT be trimmed to arm64 when arm64 is selected
+        let present = vec!["arm64".into(), "arm64e".into()];
+        let (remove, keep) = BinaryProcessor::plan_architecture_removal(&present, "arm64");
+        assert!(remove.is_empty());
+        assert_eq!(keep, vec!["arm64", "arm64e"]);
+
+        // Fat binary with x86_64, arm64, arm64e when arm64 is selected -> only remove x86_64
+        let present = vec!["x86_64".into(), "arm64".into(), "arm64e".into()];
+        let (remove, keep) = BinaryProcessor::plan_architecture_removal(&present, "arm64");
+        assert_eq!(remove, vec!["x86_64"]);
+        assert_eq!(keep, vec!["arm64", "arm64e"]);
+
+        // Fat binary with x86_64, arm64e, arm64e.x1 when arm64 is selected -> keep all arm64e variants
+        let present = vec!["x86_64".into(), "arm64e".into(), "arm64e.x1".into()];
+        let (remove, keep) = BinaryProcessor::plan_architecture_removal(&present, "arm64");
+        assert_eq!(remove, vec!["x86_64"]);
+        assert_eq!(keep, vec!["arm64e", "arm64e.x1"]);
+
+        // Selecting only x86_64 still removes arm64/arm64e for Intel Macs
+        let present = vec!["x86_64".into(), "arm64".into(), "arm64e".into()];
+        let (remove, keep) = BinaryProcessor::plan_architecture_removal(&present, "x86_64");
+        assert_eq!(remove, vec!["arm64", "arm64e"]);
+        assert_eq!(keep, vec!["x86_64"]);
+
+        // No matching arch -> to_keep is empty (caller skips binary)
+        let present = vec!["x86_64".into(), "i386".into()];
+        let (_remove, keep) = BinaryProcessor::plan_architecture_removal(&present, "arm64");
+        assert!(keep.is_empty());
+    }
 
     #[tokio::test]
     async fn test_detect_app_source() {
